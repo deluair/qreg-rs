@@ -11,6 +11,10 @@ Directory checked: `/Volumes/T7/rust-econ-fleet/real_data` (2026-12-29).
   - Row count: `2,149` complete census tracts (`1,071` group 0, `1,078` group 1).
   - Cluster count: `106` counties across 4 states in the complete-case subset (`AK`: 174, `AL`: 1,429, `AZ`: 545, `WV`: 1).
   - Model columns (`p = 10` including intercept): response `pov150`; regressors `intercept, nohsdp, unemp, hcost, crowd, sngpnt, age65, broad, log_pop, high_minority`.
+- **Large-$N$ national federal agency dataset `cms_hrrp_real.csv`:** Present (13,837 rows, 2,080,213 bytes, SHA-256 `7f5a905abbe8998c...`). Contains Centers for Medicare & Medicaid Services (CMS) FY 2024 Medicare Post-Acute Care and Hospice Utilization and Payment Public Use File (PAC PUF — Skilled Nursing Facilities: 1 national total, 52 state/territory aggregates, and 13,784 SNF providers).
+  - Extracted working slices (`examples/real_data_analysis.py`, gitignored in `benchmarks/data/`): `real_cms_snf_actual.csv` (`log_pymt_per_stay`) and `real_cms_snf_stdzd.csv` (`log_stdzd_pymt_per_stay`).
+  - Complete-case sample: `9,573` SNF providers across all `51` U.S. jurisdictions (50 states + DC; 4,211 providers dropped due to CMS small-cell suppression of `bene_dual_pct`, including `PR`), `p = 8` regressors including intercept, CFM group `high_dual = 1[bene_dual_pct >= 39.0%]` (`n_0 = 4,698`, `n_1 = 4,875`), triggering Portnoy–Koenker (1997) exact globbing on 19/19 quantiles.
+  - Full empirical replication tables, KKT diagnostics, and CFM (2013) decompositions for both datasets are documented in [`docs/EMPIRICAL_RESULTS.md`](EMPIRICAL_RESULTS.md).
 
 ## Deterministic Synthetic Benchmark Datasets
 
