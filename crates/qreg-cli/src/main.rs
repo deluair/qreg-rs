@@ -69,6 +69,7 @@ ESTIMATE OPTIONS:
     --taus <t1,t2,...>       Comma-separated quantile grid (default: 0.05..0.95)
     --tol <f64>              Interior-point tolerance (default: 1e-10)
     --bootstrap-reps <B>     Optional bootstrap draws (default: 0)
+    --vcov                   Include full p x p covariance matrices in JSON output
 
 PARITY OPTIONS:
     --bootstrap-reps <B>     Bootstrap replications at tau=0.50 (default: 200)
@@ -681,6 +682,16 @@ fn num_array(vals: &[f64]) -> JsonValue {
     JsonValue::Array(vals.iter().map(|&v| JsonValue::Number(v)).collect())
 }
 
+fn num_matrix(mat: &Matrix) -> JsonValue {
+    let p = mat.ncols();
+    let data = mat.as_slice();
+    let mut rows = Vec::with_capacity(mat.nrows());
+    for i in 0..mat.nrows() {
+        rows.push(num_array(&data[i * p..(i + 1) * p]));
+    }
+    JsonValue::Array(rows)
+}
+
 fn str_array(vals: &[String]) -> JsonValue {
     JsonValue::Array(vals.iter().cloned().map(JsonValue::String).collect())
 }
@@ -849,9 +860,12 @@ fn summarize_residuals(pfit: &QuantileProcessFit) -> (f64, f64, f64, usize) {
 
 struct QuantileSeSummary {
     hc_se: Vec<f64>,
+    hc_cov: Option<Matrix>,
     cl_se: Option<Vec<f64>>,
+    cl_cov: Option<Matrix>,
     bandwidth: f64,
     iid_se: Vec<f64>,
+    iid_cov: Option<Matrix>,
 }
 
 struct PipelineOutput {
@@ -872,6 +886,7 @@ fn run_estimation_pipeline(
     threads: usize,
     cf_bootstrap_reps: usize,
     seed: u64,
+    include_vcov: bool,
 ) -> QregResult<PipelineOutput> {
     let t_proc = Instant::now();
     let proc_cfg = ProcessConfig {
@@ -895,18 +910,23 @@ fn run_estimation_pipeline(
 
     let compute_one_se = |fit: &qreg_core::QregFit| -> QregResult<QuantileSeSummary> {
         let hc = powell_covariance(fit, &ds.x, ds.weights.as_deref(), &powell_hc_cfg)?;
-        let cl_se = match &powell_cl_cfg {
+        let (cl_se, cl_cov) = match &powell_cl_cfg {
             Some(cfg) => {
-                Some(powell_covariance(fit, &ds.x, ds.weights.as_deref(), cfg)?.std_errors)
+                let cl = powell_covariance(fit, &ds.x, ds.weights.as_deref(), cfg)?;
+                let cov = include_vcov.then_some(cl.cov_matrix);
+                (Some(cl.std_errors), cov)
             }
-            None => None,
+            None => (None, None),
         };
-        let iid_se = iid_covariance(fit, &ds.x, ds.weights.as_deref(), &iid_cfg)?.std_errors;
+        let iid = iid_covariance(fit, &ds.x, ds.weights.as_deref(), &iid_cfg)?;
         Ok(QuantileSeSummary {
             hc_se: hc.std_errors,
+            hc_cov: include_vcov.then_some(hc.cov_matrix),
             cl_se,
+            cl_cov,
             bandwidth: hc.bandwidth.unwrap_or(0.0),
-            iid_se,
+            iid_se: iid.std_errors,
+            iid_cov: include_vcov.then_some(iid.cov_matrix),
         })
     };
 
@@ -1042,6 +1062,7 @@ fn cmd_estimate(args: Vec<String>) -> QregResult<()> {
     let mut taus: Option<Vec<f64>> = None;
     let mut tol = 1e-10_f64;
     let mut use_preprocessing = true;
+    let mut include_vcov = false;
     let mut bootstrap_reps = 0_usize;
     let mut seed = 2026_u64;
     let mut spec = ColumnSpec::default();
@@ -1067,6 +1088,7 @@ fn cmd_estimate(args: Vec<String>) -> QregResult<()> {
             }
             "--seed" => seed = parse_u64(flag, &parser.take_value(flag, inline)?)?,
             "--no-preprocess" => use_preprocessing = false,
+            "--vcov" => include_vcov = true,
             other => {
                 return Err(QregError::InvalidParameter {
                     name: "cli",
@@ -1108,6 +1130,7 @@ fn cmd_estimate(args: Vec<String>) -> QregResult<()> {
         n_threads,
         bootstrap_reps,
         seed,
+        include_vcov,
     )?;
     let elapsed_ms = t_est.elapsed().as_secs_f64() * 1e3;
     let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
@@ -1117,7 +1140,7 @@ fn cmd_estimate(args: Vec<String>) -> QregResult<()> {
 
     let mut est_json = Vec::with_capacity(pfit.fits.len());
     for (fit, se) in pfit.fits.iter().zip(ses.iter()) {
-        est_json.push(JsonValue::Object(vec![
+        let mut fields = vec![
             ("tau".to_string(), JsonValue::Number(fit.tau)),
             ("coefficients".to_string(), num_array(&fit.coefficients)),
             ("powell_hc_se".to_string(), num_array(&se.hc_se)),
@@ -1160,7 +1183,22 @@ fn cmd_estimate(args: Vec<String>) -> QregResult<()> {
                 "glob_fixup_rounds".to_string(),
                 JsonValue::Number(fit.glob_fixup_rounds as f64),
             ),
-        ]));
+        ];
+        if include_vcov {
+            fields.push((
+                "powell_hc_vcov".to_string(),
+                se.hc_cov.as_ref().map_or(JsonValue::Null, num_matrix),
+            ));
+            fields.push((
+                "powell_cluster_vcov".to_string(),
+                se.cl_cov.as_ref().map_or(JsonValue::Null, num_matrix),
+            ));
+            fields.push((
+                "iid_vcov".to_string(),
+                se.iid_cov.as_ref().map_or(JsonValue::Null, num_matrix),
+            ));
+        }
+        est_json.push(JsonValue::Object(fields));
     }
 
     let mut root = vec![
@@ -1793,7 +1831,8 @@ fn cmd_bench(args: Vec<String>) -> QregResult<()> {
     let cold_load_ms = t_cold_load.elapsed().as_secs_f64() * 1e3;
 
     let t_cold_compute = Instant::now();
-    let mut last_out = run_estimation_pipeline(&ds, &taus, solver.clone(), n_threads, 0, seed)?;
+    let mut last_out =
+        run_estimation_pipeline(&ds, &taus, solver.clone(), n_threads, 0, seed, false)?;
     let cold_compute_ms = t_cold_compute.elapsed().as_secs_f64() * 1e3;
     let cold_end_to_end_ms = cold_load_ms + cold_compute_ms;
 
@@ -1801,7 +1840,7 @@ fn cmd_bench(args: Vec<String>) -> QregResult<()> {
     let mut warm_runs_ms = Vec::with_capacity(runs);
     for _ in 0..runs {
         let t_warm = Instant::now();
-        let res = run_estimation_pipeline(&ds, &taus, solver.clone(), n_threads, 0, seed)?;
+        let res = run_estimation_pipeline(&ds, &taus, solver.clone(), n_threads, 0, seed, false)?;
         warm_runs_ms.push(t_warm.elapsed().as_secs_f64() * 1e3);
         last_out = res;
     }

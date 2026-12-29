@@ -246,6 +246,83 @@ fn main() -> QregResult<()> {
 
 ---
 
+## Foreign Language Wrappers (Python, R & Stata)
+
+Zero-extra-crate wrappers let empirical researchers call the compiled `qreg` binary (`qreg-cli`, with `--vcov` for exact $p \times p$ covariance matrices) directly from Python, R, or Stata. Every wrapper auto-discovers the binary via an explicit argument (`binary` / `bin()`), `QREG_BIN`, `<repo>/target/{release,debug}/qreg`, `$CARGO_TARGET_DIR/{release,debug}/qreg`, or `PATH`.
+
+### Python — [`wrappers/python/qreg_py.py`](wrappers/python/qreg_py.py)
+
+Requires only the Python standard library and `numpy` (Pandas `DataFrame`/`Series` are accepted automatically via duck typing).
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+from qreg_py import qreg, qreg_from_csv
+
+# NumPy / Pandas interface -> QregResult with NumPy arrays (.coefficients, .std_errors, .vcov, .counterfactual)
+res = qreg(
+    log_wage, X,
+    taus=[0.10, 0.25, 0.50, 0.75, 0.90],
+    cluster=clusters,
+    group=union,
+    x_names=["education", "experience", "union"],
+)
+print(res.summary(tau=0.50))
+
+# Or stream a CSV straight into Rust with zero Python copy
+csv_res = qreg_from_csv("benchmarks/data/scale.csv", y_col="log_wage", cluster_col="cluster", group_col="group")
+```
+
+Run the built-in doctest and self-contained Mincer example:
+
+```bash
+python3 -m doctest -v wrappers/python/qreg_py.py
+python3 wrappers/python/qreg_py.py
+```
+
+### R — [`wrappers/r/qreg.R`](wrappers/r/qreg.R)
+
+Uses `data.table::fwrite` (falling back to base `utils::write.csv`) and a built-in pure base-R RFC 8259 JSON parser (no `jsonlite` dependency). Returns an S3 `"qreg_rs"` list with `$tidy` (`data.frame`), `$fit_stats`, `$counterfactual$table`, and standard `coef()`, `vcov()`, `print()`, and `summary()` methods.
+
+```r
+source("wrappers/r/qreg.R")
+
+fit <- qreg(
+  log_wage ~ education + experience + union,
+  data = df,
+  tau = c(0.10, 0.25, 0.50, 0.75, 0.90),
+  cluster = "cluster",
+  group = "union"
+)
+summary(fit, tau = 0.50)
+head(fit$tidy)
+vcov(fit)[["tau=0.5"]]
+```
+
+Run the self-contained example directly: `Rscript wrappers/r/qreg.R`.
+
+### Stata — [`wrappers/stata/qreg.ado`](wrappers/stata/qreg.ado)
+
+Marshals the active sample to a full-precision temporary CSV, calls `qreg` via `shell`, parses JSON in pure built-in Mata (zero Python/`jq`/SSC dependencies), and posts `e(b)`, full $p \times p$ `e(V)`, `e(sample)`, process matrices (`e(B)`, `e(SE)`, `e(taus)`), `e(cfm)`, and scalars into both `e()` and `r()` (preserving `r(table)` and working natively with `test`, `lincom`, and replay `qreg`).
+
+```stata
+adopath ++ "/path/to/qreg-rs/wrappers/stata"
+
+* Single quantile with Powell HC SEs
+qreg log_wage education experience union, quantile(0.5)
+test education = 0.10
+
+* Full quantile process + cluster-robust SEs + CFM (2013) decomposition
+qreg log_wage education experience union, ///
+    taus(0.10 0.25 0.50 0.75 0.90) vce(cluster cluster) group(union)
+ereturn list
+return list
+matrix list e(B)
+matrix list e(cfm)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Parity targets: **`1e-6`** on quantile coefficients, **`1e-4`** on check-loss objective, **`1e-6`** on SEs, **`1e-5`** on CFM curves.
@@ -335,6 +412,10 @@ qreg-rs/
 │   ├── MATH_SPEC.md                 # Complete mathematical & algorithmic specification
 │   ├── AUDIT_REPORT.md              # Stage 7 adversarial audit report (10 findings fixed)
 │   └── DATA_PROVENANCE.md           # Real empirical dataset & synthetic DGP provenance
+├── wrappers/
+│   ├── python/qreg_py.py            # Zero-extra-dep Python/NumPy wrapper + doctests & example
+│   ├── r/qreg.R                     # R wrapper (data.table::fwrite + pure base-R JSON parser, S3 API)
+│   └── stata/qreg.ado               # Stata .ado wrapper (temp CSV + shell + pure Mata JSON -> e()/r())
 └── scripts/
     └── verify.sh                    # Local-only 4-gate CI verification script
 ```

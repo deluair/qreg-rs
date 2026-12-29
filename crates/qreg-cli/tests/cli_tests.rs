@@ -256,6 +256,123 @@ fn cli_estimate_typed_csv_string_clusters_and_intercept() -> QregResult<()> {
 }
 
 #[test]
+fn cli_estimate_vcov_flag_emits_exact_covariance_matrices() -> QregResult<()> {
+    let csv_path = temp_file("vcov_dgp", "csv");
+    let csv_str = csv_path.to_string_lossy().to_string();
+
+    let dgp_out = run_qreg(&[
+        "dgp",
+        "--output",
+        &csv_str,
+        "--n",
+        "180",
+        "--clusters",
+        "10",
+        "--seed",
+        "321",
+    ])?;
+    assert!(dgp_out.status.success());
+
+    // Without --vcov, covariance matrices are omitted
+    let no_vcov = run_qreg(&[
+        "estimate",
+        "--input",
+        &csv_str,
+        "--tau",
+        "0.5",
+        "--threads",
+        "1",
+    ])?;
+    assert!(no_vcov.status.success());
+    let no_vcov_json = JsonValue::parse(String::from_utf8_lossy(&no_vcov.stdout).trim())?;
+    let est_plain = &json_array(&no_vcov_json, "estimates").ok_or(QregError::InvalidParameter {
+        name: "estimates",
+        reason: "missing estimates".to_string(),
+    })?[0];
+    assert!(json_field(est_plain, "powell_hc_vcov").is_none());
+
+    // With --vcov, full symmetric p x p covariance matrices are emitted with diag == se^2
+    let with_vcov = run_qreg(&[
+        "estimate",
+        "--input",
+        &csv_str,
+        "--tau",
+        "0.5",
+        "--vcov",
+        "--threads",
+        "1",
+    ])?;
+    let _ = fs::remove_file(&csv_path);
+    assert!(
+        with_vcov.status.success(),
+        "estimate --vcov failed: {}",
+        String::from_utf8_lossy(&with_vcov.stderr)
+    );
+    let vcov_json = JsonValue::parse(String::from_utf8_lossy(&with_vcov.stdout).trim())?;
+    let est = &json_array(&vcov_json, "estimates").ok_or(QregError::InvalidParameter {
+        name: "estimates",
+        reason: "missing estimates".to_string(),
+    })?[0];
+
+    for (se_key, vcov_key) in [
+        ("powell_hc_se", "powell_hc_vcov"),
+        ("powell_cluster_se", "powell_cluster_vcov"),
+        ("iid_se", "iid_vcov"),
+    ] {
+        let ses = json_array(est, se_key).ok_or(QregError::InvalidParameter {
+            name: "se",
+            reason: format!("missing {se_key}"),
+        })?;
+        let rows = json_array(est, vcov_key).ok_or(QregError::InvalidParameter {
+            name: "vcov",
+            reason: format!("missing {vcov_key}"),
+        })?;
+        let p = ses.len();
+        assert_eq!(rows.len(), p, "{vcov_key} row count mismatch");
+        for i in 0..p {
+            let JsonValue::Array(ref row_i) = rows[i] else {
+                return Err(QregError::InvalidParameter {
+                    name: "vcov",
+                    reason: format!("{vcov_key} row {i} not an array"),
+                });
+            };
+            assert_eq!(row_i.len(), p);
+            let JsonValue::Number(se_i) = ses[i] else {
+                return Err(QregError::InvalidParameter {
+                    name: "se",
+                    reason: "non-numeric SE".to_string(),
+                });
+            };
+            let JsonValue::Number(var_ii) = row_i[i] else {
+                return Err(QregError::InvalidParameter {
+                    name: "vcov",
+                    reason: "non-numeric variance".to_string(),
+                });
+            };
+            assert!(
+                (var_ii.sqrt() - se_i).abs() < 1e-12,
+                "{vcov_key} diag[{i}] mismatch: sqrt({var_ii}) vs {se_i}"
+            );
+            for j in 0..p {
+                let JsonValue::Array(ref row_j) = rows[j] else {
+                    return Err(QregError::InvalidParameter {
+                        name: "vcov",
+                        reason: "row_j not array".to_string(),
+                    });
+                };
+                if let (JsonValue::Number(vij), JsonValue::Number(vji)) = (&row_i[j], &row_j[i]) {
+                    assert!(
+                        (vij - vji).abs() < 1e-14,
+                        "{vcov_key} not symmetric at ({i},{j})"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_parity_runs_and_writes_valid_report() -> QregResult<()> {
     let csv_path = temp_file("parity_in", "csv");
     let json_path = temp_file("parity_out", "json");
