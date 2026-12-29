@@ -47,9 +47,10 @@ pub use dgp::{generate_mincer_panel, MincerDgpConfig};
 pub use error::{QregError, QregResult};
 pub use inference::{
     bootstrap_quantile, bootstrap_quantile_process, iid_covariance, permutation_test_quantile,
-    powell_bandwidth, powell_covariance, wald_slope_equality_test, wald_test_linear, BandwidthRule,
-    BootstrapConfig, BootstrapMethod, IidConfig, InferenceResult, KernelType, PermutationConfig,
-    PermutationResult, PowellConfig, ProcessInferenceResult, WaldTestResult, WildWeightType,
+    powell_bandwidth, powell_covariance, wald_slope_equality_from_interquantile,
+    wald_slope_equality_test, wald_test_linear, BandwidthRule, BootstrapConfig, BootstrapMethod,
+    IidConfig, InferenceCache, InferenceResult, KernelType, PermutationConfig, PermutationResult,
+    PowellConfig, ProcessInferenceResult, WaldTestResult, WildWeightType,
 };
 pub use io::{
     load_csv, load_csv_typed, write_csv, CsvCell, CsvTable, Dataset, JsonValue, TypedCsvTable,

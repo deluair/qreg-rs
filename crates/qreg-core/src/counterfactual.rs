@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::{QregError, QregResult};
 use crate::inference::{compact_weighted_subset_into, index_clusters, IQR_TO_SD};
 use crate::linalg::{
-    dot_unrolled4, kahan_sum, normal_inv_cdf, sample_quantile, weighted_quantile, welford_mean_var,
-    Matrix,
+    dot_unrolled4, kahan_sum, normal_inv_cdf, sample_quantile, sample_quantiles_batch,
+    sample_quantiles_batch_in_place, weighted_quantile, welford_mean_var, Matrix,
 };
 use crate::process::{
-    canonical_tau_grid, fit_quantile_process, resolve_thread_count, validate_tau_grid,
-    ProcessConfig,
+    canonical_tau_grid, fit_quantile_process, fit_two_quantile_processes_shared,
+    resolve_thread_count, validate_tau_grid, ProcessConfig,
 };
 use crate::rng::Rng;
 use crate::solver::SolverConfig;
@@ -382,6 +382,76 @@ pub fn counterfactual_cdf(
     Ok(out)
 }
 
+/// Fast cache-tiled 4x4 computation of all `n_k * m` predicted values `{x_{ki}^T beta_j(u_m)}`
+/// into a flat `Vec<f64>` (used when observation weights and quadrature weights are uniform).
+fn fill_predictions_flat_into(beta_j: &Matrix, x_k: &Matrix, vals: &mut Vec<f64>) {
+    let m = beta_j.nrows();
+    let n_k = x_k.nrows();
+    let p = x_k.ncols();
+    let needed = n_k * m;
+    vals.clear();
+    if vals.capacity() < needed {
+        vals.reserve(needed - vals.capacity());
+    }
+    vals.resize(needed, 0.0);
+
+    let x_data = x_k.as_slice();
+    let b_data = beta_j.as_slice();
+    let p4 = (p / 4) * 4;
+
+    let mut i = 0_usize;
+    while i + 4 <= n_k {
+        let base = i * p;
+        let x0 = &x_data[base..base + p];
+        let x1 = &x_data[base + p..base + 2 * p];
+        let x2 = &x_data[base + 2 * p..base + 3 * p];
+        let x3 = &x_data[base + 3 * p..base + 4 * p];
+        let out0 = i * m;
+        let out1 = out0 + m;
+        let out2 = out1 + m;
+        let out3 = out2 + m;
+
+        let mut r = 0_usize;
+        while r < m {
+            let br = &b_data[r * p..(r + 1) * p];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let mut j = 0_usize;
+            while j < p4 {
+                let (b0, b1, b2, b3) = (br[j], br[j + 1], br[j + 2], br[j + 3]);
+                s0 += (x0[j] * b0 + x0[j + 1] * b1) + (x0[j + 2] * b2 + x0[j + 3] * b3);
+                s1 += (x1[j] * b0 + x1[j + 1] * b1) + (x1[j + 2] * b2 + x1[j + 3] * b3);
+                s2 += (x2[j] * b0 + x2[j + 1] * b1) + (x2[j + 2] * b2 + x2[j + 3] * b3);
+                s3 += (x3[j] * b0 + x3[j + 1] * b1) + (x3[j + 2] * b2 + x3[j + 3] * b3);
+                j += 4;
+            }
+            while j < p {
+                let bj = br[j];
+                s0 += x0[j] * bj;
+                s1 += x1[j] * bj;
+                s2 += x2[j] * bj;
+                s3 += x3[j] * bj;
+                j += 1;
+            }
+            vals[out0 + r] = s0;
+            vals[out1 + r] = s1;
+            vals[out2 + r] = s2;
+            vals[out3 + r] = s3;
+            r += 1;
+        }
+        i += 4;
+    }
+    while i < n_k {
+        let x_row = &x_data[i * p..(i + 1) * p];
+        let out_off = i * m;
+        for r in 0..m {
+            let b_row = &b_data[r * p..(r + 1) * p];
+            vals[out_off + r] = dot_unrolled4(x_row, b_row);
+        }
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn counterfactual_quantiles_into(
     beta_j: &Matrix,
     x_k: &Matrix,
@@ -390,7 +460,51 @@ fn counterfactual_quantiles_into(
     eval_taus: &[f64],
     quadrature: QuadratureRule,
     pairs: &mut Vec<(f64, f64)>,
+    vals: &mut Vec<f64>,
 ) -> QregResult<Vec<f64>> {
+    // Exact unweighted uniform-weight fast path (Equal or Trimmed): halves memory traffic
+    // from 16 bytes/entry to 8 bytes/entry and replaces full sort with cascading quickselect.
+    let is_uniform_quad = matches!(
+        quadrature,
+        QuadratureRule::Equal | QuadratureRule::Trimmed { .. }
+    );
+    if weights_k.is_none() && is_uniform_quad {
+        let m = reg_taus.len();
+        let n_k = x_k.nrows();
+        let p = x_k.ncols();
+        if beta_j.nrows() != m {
+            return Err(QregError::DimensionMismatch {
+                context: "counterfactual (beta_j rows vs reg_taus)",
+                expected: m,
+                got: beta_j.nrows(),
+            });
+        }
+        if beta_j.ncols() != p {
+            return Err(QregError::DimensionMismatch {
+                context: "counterfactual (beta_j cols vs x_k cols)",
+                expected: p,
+                got: beta_j.ncols(),
+            });
+        }
+        if n_k == 0 || p == 0 {
+            return Err(QregError::InsufficientObservations { n: n_k, p });
+        }
+        let (_, offset, scale) = quadrature_weights(reg_taus, quadrature)?;
+        fill_predictions_flat_into(beta_j, x_k, vals);
+
+        if matches!(quadrature, QuadratureRule::Equal) {
+            return Ok(sample_quantiles_batch_in_place(vals, eval_taus));
+        }
+        // Trimmed uniform weights
+        let total = vals.len();
+        let mut mapped_taus = Vec::with_capacity(eval_taus.len());
+        for &tau in eval_taus {
+            mapped_taus.push(((tau - offset) / scale).clamp(1e-15, 1.0 - 1e-15));
+        }
+        let _ = total;
+        return Ok(sample_quantiles_batch_in_place(vals, &mapped_taus));
+    }
+
     let (offset, scale) =
         build_sorted_support_into(beta_j, x_k, weights_k, reg_taus, quadrature, pairs)?;
 
@@ -445,8 +559,9 @@ pub fn counterfactual_quantiles(
         }
     }
     let mut pairs = Vec::new();
+    let mut vals = Vec::new();
     counterfactual_quantiles_into(
-        beta_j, x_k, weights_k, reg_taus, eval_taus, quadrature, &mut pairs,
+        beta_j, x_k, weights_k, reg_taus, eval_taus, quadrature, &mut pairs, &mut vals,
     )
 }
 
@@ -455,13 +570,13 @@ fn empirical_quantiles(
     weights: Option<&[f64]>,
     eval_taus: &[f64],
 ) -> QregResult<Vec<f64>> {
+    if weights.is_none() {
+        return sample_quantiles_batch(y, eval_taus);
+    }
+    let w = weights.unwrap_or(&[]);
     let mut out = Vec::with_capacity(eval_taus.len());
     for &tau in eval_taus {
-        let q = match weights {
-            Some(w) => weighted_quantile(y, w, tau)?,
-            None => sample_quantile(y, tau)?,
-        };
-        out.push(q);
+        out.push(weighted_quantile(y, w, tau)?);
     }
     Ok(out)
 }
@@ -947,8 +1062,7 @@ pub fn decompose_counterfactual(
         compute_crossing_diagnostics: false,
     };
 
-    let fit0 = fit_quantile_process(y0, x0, w0, &proc_cfg)?;
-    let fit1 = fit_quantile_process(y1, x1, w1, &proc_cfg)?;
+    let (fit0, fit1) = fit_two_quantile_processes_shared(y0, x0, w0, y1, x1, w1, &proc_cfg)?;
 
     let n_threads_pt = resolve_thread_count(config.n_threads, 3);
     let (q00, q11, qcf) = if n_threads_pt >= 2 {
@@ -1117,6 +1231,7 @@ pub fn decompose_counterfactual(
         x1s: Vec<f64>,
         w1s: Vec<f64>,
         pairs: Vec<(f64, f64)>,
+        vals: Vec<f64>,
     }
 
     impl CfScratch {
@@ -1151,6 +1266,7 @@ pub fn decompose_counterfactual(
                 x1s: Vec::with_capacity(n1 * p),
                 w1s: Vec::with_capacity(n1),
                 pairs: Vec::with_capacity(n0.max(n1) * m_reg),
+                vals: Vec::new(),
             }
         }
     }
@@ -1230,6 +1346,7 @@ pub fn decompose_counterfactual(
                 &config.eval_taus,
                 config.quadrature,
                 &mut sc.pairs,
+                &mut sc.vals,
             )
             .ok()?;
             let b_q11 = counterfactual_quantiles_into(
@@ -1240,6 +1357,7 @@ pub fn decompose_counterfactual(
                 &config.eval_taus,
                 config.quadrature,
                 &mut sc.pairs,
+                &mut sc.vals,
             )
             .ok()?;
             let b_qcf = match config.order {
@@ -1251,6 +1369,7 @@ pub fn decompose_counterfactual(
                     &config.eval_taus,
                     config.quadrature,
                     &mut sc.pairs,
+                    &mut sc.vals,
                 )
                 .ok()?,
                 DecompositionOrder::ReferenceGroup1 => counterfactual_quantiles_into(
@@ -1261,6 +1380,7 @@ pub fn decompose_counterfactual(
                     &config.eval_taus,
                     config.quadrature,
                     &mut sc.pairs,
+                    &mut sc.vals,
                 )
                 .ok()?,
             };

@@ -21,9 +21,9 @@ use qreg_core::counterfactual::{
 use qreg_core::dgp::{generate_mincer_panel, MincerDgpConfig};
 use qreg_core::error::{QregError, QregResult};
 use qreg_core::inference::{
-    bootstrap_quantile, iid_covariance, powell_covariance, wald_slope_equality_test, BandwidthRule,
-    BootstrapConfig, BootstrapMethod, IidConfig, InferenceResult, KernelType, PowellConfig,
-    WaldTestResult, WildWeightType,
+    bootstrap_quantile, iid_covariance, powell_covariance, wald_slope_equality_from_interquantile,
+    wald_slope_equality_test, BandwidthRule, BootstrapConfig, BootstrapMethod, IidConfig,
+    InferenceCache, InferenceResult, KernelType, PowellConfig, WaldTestResult, WildWeightType,
 };
 use qreg_core::io::{
     load_csv, load_csv_typed, write_csv, CsvCell, CsvTable, Dataset, JsonValue, TypedCsvTable,
@@ -899,26 +899,26 @@ fn run_estimation_pipeline(
     let process_ms = t_proc.elapsed().as_secs_f64() * 1e3;
 
     let t_inf = Instant::now();
-    let powell_hc_cfg = PowellConfig::default();
-    let powell_cl_cfg = ds.clusters.as_ref().map(|cl| PowellConfig {
-        cluster_ids: Some(cl.clone()),
+    let powell_cfg = PowellConfig {
+        cluster_ids: ds.clusters.clone(),
         ..PowellConfig::default()
-    });
+    };
     let iid_cfg = IidConfig::default();
+    let inf_cache = InferenceCache::new(&ds.x, ds.weights.as_deref(), ds.clusters.as_deref())?;
     let k_len = pfit.fits.len();
     let se_threads = threads.max(1).min(k_len.max(1));
 
     let compute_one_se = |fit: &qreg_core::QregFit| -> QregResult<QuantileSeSummary> {
-        let hc = powell_covariance(fit, &ds.x, ds.weights.as_deref(), &powell_hc_cfg)?;
-        let (cl_se, cl_cov) = match &powell_cl_cfg {
-            Some(cfg) => {
-                let cl = powell_covariance(fit, &ds.x, ds.weights.as_deref(), cfg)?;
+        let (hc, cl_opt) =
+            inf_cache.powell_hc_and_cluster(fit, &ds.x, ds.weights.as_deref(), &powell_cfg)?;
+        let (cl_se, cl_cov) = match cl_opt {
+            Some(cl) => {
                 let cov = include_vcov.then_some(cl.cov_matrix);
                 (Some(cl.std_errors), cov)
             }
             None => (None, None),
         };
-        let iid = iid_covariance(fit, &ds.x, ds.weights.as_deref(), &iid_cfg)?;
+        let iid = inf_cache.iid_covariance_cached(fit, &ds.x, ds.weights.as_deref(), &iid_cfg)?;
         Ok(QuantileSeSummary {
             hc_se: hc.std_errors,
             hc_cov: include_vcov.then_some(hc.cov_matrix),
@@ -981,22 +981,21 @@ fn run_estimation_pipeline(
         out
     };
 
+    let n_clusters_opt = ds.clusters.as_ref().map(|c| count_distinct(c));
     let (iq_90_10, wald_90_10) = match (find_tau_index(taus, 0.10), find_tau_index(taus, 0.90)) {
         (Some(i10), Some(i90)) => {
-            let pcfg = powell_cl_cfg.as_ref().unwrap_or(&powell_hc_cfg);
             let iq = interquantile_difference(
                 &pfit.fits[i10],
                 &pfit.fits[i90],
                 &ds.x,
                 ds.weights.as_deref(),
-                pcfg,
+                &powell_cfg,
             )?;
-            let wald = match wald_slope_equality_test(
-                &pfit.fits[i10],
-                &pfit.fits[i90],
-                &ds.x,
-                ds.weights.as_deref(),
-                pcfg,
+            let wald = match wald_slope_equality_from_interquantile(
+                &iq,
+                ds.n_obs(),
+                n_clusters_opt,
+                powell_cfg.small_sample_dof,
                 true,
             ) {
                 Ok(w) => Some(w),
@@ -1854,6 +1853,33 @@ fn cmd_bench(args: Vec<String>) -> QregResult<()> {
     let mean_ms = warm_runs_ms.iter().sum::<f64>() / (runs as f64);
     let median_end_to_end_ms = median_ms + cold_load_ms;
 
+    // 3. Thread-scaling comparison (1 thread vs N threads, dataset resident in memory)
+    let threads_1_ms = if n_threads == 1 {
+        median_ms
+    } else {
+        let mut t1_runs_ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t1 = Instant::now();
+            let _ = run_estimation_pipeline(&ds, &taus, solver.clone(), 1, 0, seed, false)?;
+            t1_runs_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        median_f64(&t1_runs_ms)
+    };
+    let speedup_n_vs_1 = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        0.0
+    };
+    let threads_scaling = JsonValue::Object(vec![
+        ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+        ("threads_n".to_string(), JsonValue::Number(n_threads as f64)),
+        ("threads_n_ms".to_string(), JsonValue::Number(median_ms)),
+        (
+            "speedup_n_vs_1".to_string(),
+            JsonValue::Number(speedup_n_vs_1),
+        ),
+    ]);
+
     let (max_gap, max_primal, max_dual, preproc_count) = summarize_residuals(&last_out.pfit);
     let n_clusters = ds.clusters.as_ref().map(|c| count_distinct(c));
 
@@ -1930,10 +1956,12 @@ fn cmd_bench(args: Vec<String>) -> QregResult<()> {
         ),
         ("warm_runs_ms".to_string(), num_array(&warm_runs_ms)),
         ("median_ms".to_string(), JsonValue::Number(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Number(median_ms)),
         (
             "median_end_to_end_ms".to_string(),
             JsonValue::Number(median_end_to_end_ms),
         ),
+        ("threads_scaling".to_string(), threads_scaling),
         ("min_ms".to_string(), JsonValue::Number(min_ms)),
         ("max_ms".to_string(), JsonValue::Number(max_ms)),
         ("mean_ms".to_string(), JsonValue::Number(mean_ms)),

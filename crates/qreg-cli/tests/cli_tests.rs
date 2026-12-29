@@ -480,6 +480,21 @@ fn cli_bench_runs_cold_and_warm_timings() -> QregResult<()> {
         Some(2)
     );
     assert!(json_number(&report, "median_ms").unwrap_or(0.0) > 0.0);
+    assert_eq!(
+        json_number(&report, "scale_ms_median"),
+        json_number(&report, "median_ms")
+    );
+    let ts = json_field(&report, "threads_scaling").ok_or(QregError::InvalidParameter {
+        name: "threads_scaling",
+        reason: "missing threads_scaling object".to_string(),
+    })?;
+    assert!(json_number(ts, "threads_1_ms").unwrap_or(0.0) > 0.0);
+    assert_eq!(json_number(ts, "threads_n"), Some(2.0));
+    assert_eq!(
+        json_number(ts, "threads_n_ms"),
+        json_number(&report, "median_ms")
+    );
+    assert!(json_number(ts, "speedup_n_vs_1").unwrap_or(0.0) > 0.0);
     assert!(json_number(&report, "cold_end_to_end_ms").unwrap_or(0.0) > 0.0);
     assert!(json_number(&report, "max_duality_gap").unwrap_or(1.0) < 1e-9);
 

@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::{QregError, QregResult};
 use crate::linalg::{
     chi2_pvalue, dot_kahan, erfc, f_pvalue, kahan_sum, mat_vec, norm2, normal_inv_cdf, normal_pdf,
-    sample_quantile, student_t_inv_cdf, student_t_two_sided_pvalue, weighted_quantile,
-    welford_mean_var, xt_w_x, CholeskyFactor, LdltFactor, Matrix, QrFactor,
+    sample_quantile, sample_quantile_pair_in_place, student_t_inv_cdf, student_t_two_sided_pvalue,
+    weighted_quantile, welford_mean_var, xt_w_x, CholeskyFactor, CompactQr, LdltFactor, Matrix,
 };
 use crate::process::{
-    interquantile_difference, resolve_thread_count, QuantileProcessFit, UniformBand,
+    interquantile_difference, resolve_thread_count, InterquantileResult, QuantileProcessFit,
+    UniformBand,
 };
 use crate::rng::Rng;
 use crate::solver::{fit_quantile, fit_quantile_perturbed, QregFit, SolverConfig};
@@ -302,8 +303,8 @@ pub fn powell_bandwidth(
     }
     let (_, var) = welford_mean_var(residuals)?;
     let sd = var.max(0.0).sqrt();
-    let q75 = sample_quantile(residuals, 0.75)?;
-    let q25 = sample_quantile(residuals, 0.25)?;
+    let mut r_buf = residuals.to_vec();
+    let (q25, q75) = sample_quantile_pair_in_place(&mut r_buf, 0.25, 0.75)?;
     let iqr_sd = (q75 - q25) / IQR_TO_SD;
     let s_hat = if iqr_sd > 0.0 { sd.min(iqr_sd) } else { sd };
 
@@ -575,6 +576,181 @@ fn build_inference_result(
         n_clusters,
         method_label,
     })
+}
+
+/// Reusable precomputed design-matrix Gram matrices and cluster index shared across
+/// multiple quantile inference calls (Powell HC, Powell Cluster, IID, IQ, Wald) on the
+/// same sample `(X, weights, cluster_ids)`.
+#[derive(Debug, Clone)]
+pub struct InferenceCache {
+    n_obs: usize,
+    n_params: usize,
+    xtx_w2: Matrix,
+    xtx_inv_iid: Matrix,
+    cluster_info: Option<(usize, Vec<Vec<usize>>)>,
+}
+
+impl InferenceCache {
+    /// Builds cached `X^T W^2 X`, the IID covariance base matrix, and optional cluster indexing
+    /// once for repeated inference calls on `(x, weights, cluster_ids)`.
+    pub fn new(
+        x: &Matrix,
+        weights: Option<&[f64]>,
+        cluster_ids: Option<&[usize]>,
+    ) -> QregResult<Self> {
+        let n = x.nrows();
+        let p = x.ncols();
+        if p == 0 || n <= p {
+            return Err(QregError::InsufficientObservations { n, p });
+        }
+        validate_weights("InferenceCache::new (weights vs X)", weights, n)?;
+        let cluster_info = match cluster_ids {
+            Some(cl) => {
+                if cl.len() != n {
+                    return Err(QregError::DimensionMismatch {
+                        context: "InferenceCache::new (cluster_ids)",
+                        expected: n,
+                        got: cl.len(),
+                    });
+                }
+                Some(index_clusters(cl)?)
+            }
+            None => None,
+        };
+        let (xtx_w2, xtx_inv_iid) = match weights {
+            None => {
+                let ones = vec![1.0_f64; n];
+                let xtx = xt_w_x(x, &ones)?;
+                let inv = match CholeskyFactor::decompose(&xtx, false).and_then(|c| c.inverse()) {
+                    Ok(m) => m,
+                    Err(_) => LdltFactor::decompose(&xtx)?.inverse()?,
+                };
+                (xtx, inv)
+            }
+            Some(w) => {
+                let xtwx = xt_w_x(x, w)?;
+                let xtwx_inv =
+                    match CholeskyFactor::decompose(&xtwx, false).and_then(|c| c.inverse()) {
+                        Ok(m) => m,
+                        Err(_) => LdltFactor::decompose(&xtwx)?.inverse()?,
+                    };
+                let w_sq: Vec<f64> = w.iter().map(|&wi| wi * wi).collect();
+                let meat = xt_w_x(x, &w_sq)?;
+                let iid_base = xtwx_inv.mat_mul(&meat)?.mat_mul(&xtwx_inv)?;
+                (meat, iid_base)
+            }
+        };
+        Ok(Self {
+            n_obs: n,
+            n_params: p,
+            xtx_w2,
+            xtx_inv_iid,
+            cluster_info,
+        })
+    }
+
+    /// Computes Powell (1991) HC and optional cluster-robust inference simultaneously from a
+    /// single shared bread inversion `A_n(tau)^{-1}` and cached `X^T W^2 X` / cluster index.
+    pub fn powell_hc_and_cluster(
+        &self,
+        fit: &QregFit,
+        x: &Matrix,
+        weights: Option<&[f64]>,
+        config: &PowellConfig,
+    ) -> QregResult<(InferenceResult, Option<InferenceResult>)> {
+        config.validate()?;
+        let n = self.n_obs;
+        let p = self.n_params;
+        if x.nrows() != n || x.ncols() != p || fit.coefficients.len() != p {
+            return Err(QregError::DimensionMismatch {
+                context: "InferenceCache::powell_hc_and_cluster",
+                expected: p,
+                got: fit.coefficients.len(),
+            });
+        }
+        let (a_inv, c_n) = powell_bread_inverse(fit, x, weights, config)?;
+
+        let raw_hc = a_inv.mat_mul(&self.xtx_w2)?.mat_mul(&a_inv)?;
+        let c_dof_hc = if config.small_sample_dof {
+            (n as f64) / ((n - p) as f64)
+        } else {
+            1.0
+        };
+        let hc_cov = scale_symmetrize(&raw_hc, c_dof_hc * fit.tau * (1.0 - fit.tau))?;
+        let hc_dof = config.small_sample_dof.then_some((n - p) as f64);
+        let hc_res = build_inference_result(
+            fit.tau,
+            fit.coefficients.clone(),
+            hc_cov,
+            None,
+            InferenceMeta {
+                alpha: config.alpha,
+                dof: hc_dof,
+                bandwidth: Some(c_n),
+                n_clusters: None,
+                method_label: format!("Powell ({:?}, {:?})", config.kernel, config.bandwidth_rule),
+            },
+        )?;
+
+        let cl_res = if let Some((g_count, ref members)) = self.cluster_info {
+            let scores = cluster_score_vectors(fit, x, weights, members)?;
+            let mut meat = vec![0.0_f64; p * p];
+            for g_idx in 0..g_count {
+                let s_g = &scores[g_idx * p..(g_idx + 1) * p];
+                for i in 0..p {
+                    let si = s_g[i];
+                    for j in i..p {
+                        meat[i * p + j] += si * s_g[j];
+                    }
+                }
+            }
+            for i in 0..p {
+                for j in (i + 1)..p {
+                    meat[j * p + i] = meat[i * p + j];
+                }
+            }
+            let meat_mat = Matrix::from_raw_trusted(p, p, meat);
+            let raw_cl = a_inv.mat_mul(&meat_mat)?.mat_mul(&a_inv)?;
+            let c_dof_cl = if config.small_sample_dof {
+                ((g_count as f64) / ((g_count - 1) as f64)) * (((n - 1) as f64) / ((n - p) as f64))
+            } else {
+                1.0
+            };
+            let cl_cov = scale_symmetrize(&raw_cl, c_dof_cl)?;
+            let cl_dof = config.small_sample_dof.then_some((g_count - 1) as f64);
+            Some(build_inference_result(
+                fit.tau,
+                fit.coefficients.clone(),
+                cl_cov,
+                None,
+                InferenceMeta {
+                    alpha: config.alpha,
+                    dof: cl_dof,
+                    bandwidth: Some(c_n),
+                    n_clusters: Some(g_count),
+                    method_label: format!(
+                        "Powell-Cluster ({:?}, {:?})",
+                        config.kernel, config.bandwidth_rule
+                    ),
+                },
+            )?)
+        } else {
+            None
+        };
+
+        Ok((hc_res, cl_res))
+    }
+
+    /// Computes analytic IID sparsity inference reusing the cached `(X^T W X)^{-1} (X^T W^2 X) (X^T W X)^{-1}` matrix.
+    pub fn iid_covariance_cached(
+        &self,
+        fit: &QregFit,
+        x: &Matrix,
+        weights: Option<&[f64]>,
+        config: &IidConfig,
+    ) -> QregResult<InferenceResult> {
+        iid_covariance_core(fit, x, weights, config, Some(&self.xtx_inv_iid))
+    }
 }
 
 /// Computes the Powell (1991) kernel sandwich covariance matrix and inference table
@@ -1606,6 +1782,16 @@ pub fn iid_covariance(
     weights: Option<&[f64]>,
     config: &IidConfig,
 ) -> QregResult<InferenceResult> {
+    iid_covariance_core(fit, x, weights, config, None)
+}
+
+fn iid_covariance_core(
+    fit: &QregFit,
+    x: &Matrix,
+    weights: Option<&[f64]>,
+    config: &IidConfig,
+    cached_raw_cov: Option<&Matrix>,
+) -> QregResult<InferenceResult> {
     config.validate()?;
     let n = x.nrows();
     let p = x.ncols();
@@ -1670,28 +1856,23 @@ pub fn iid_covariance(
                     }
                 }
             }
-            let (q_hi, q_lo) = if nz_res.len() > p {
+            let (q_lo, q_hi) = if nz_res.len() > p {
                 if weights.is_some() {
                     (
-                        weighted_quantile(&nz_res, &nz_w, tau + h)?,
                         weighted_quantile(&nz_res, &nz_w, tau - h)?,
+                        weighted_quantile(&nz_res, &nz_w, tau + h)?,
                     )
                 } else {
-                    (
-                        sample_quantile(&nz_res, tau + h)?,
-                        sample_quantile(&nz_res, tau - h)?,
-                    )
+                    sample_quantile_pair_in_place(&mut nz_res, tau - h, tau + h)?
                 }
             } else if let Some(w) = weights {
                 (
-                    weighted_quantile(&fit.residuals, w, tau + h)?,
                     weighted_quantile(&fit.residuals, w, tau - h)?,
+                    weighted_quantile(&fit.residuals, w, tau + h)?,
                 )
             } else {
-                (
-                    sample_quantile(&fit.residuals, tau + h)?,
-                    sample_quantile(&fit.residuals, tau - h)?,
-                )
+                let mut r_buf = fit.residuals.clone();
+                sample_quantile_pair_in_place(&mut r_buf, tau - h, tau + h)?
             };
             let s_hat = (q_hi - q_lo) / (2.0 * h);
             if !s_hat.is_finite() || s_hat <= 0.0 {
@@ -1736,29 +1917,33 @@ pub fn iid_covariance(
     };
     let factor = c_dof * sparsity * sparsity * tau * (1.0 - tau);
 
-    let raw_cov = match weights {
-        None => {
-            let ones = vec![1.0_f64; n];
-            let xtx = xt_w_x(x, &ones)?;
-            match CholeskyFactor::decompose(&xtx, false).and_then(|c| c.inverse()) {
-                Ok(inv) => inv,
-                Err(_) => LdltFactor::decompose(&xtx)?.inverse()?,
+    let cov_matrix = if let Some(raw_cov) = cached_raw_cov {
+        scale_symmetrize(raw_cov, factor)?
+    } else {
+        let raw_cov = match weights {
+            None => {
+                let ones = vec![1.0_f64; n];
+                let xtx = xt_w_x(x, &ones)?;
+                match CholeskyFactor::decompose(&xtx, false).and_then(|c| c.inverse()) {
+                    Ok(inv) => inv,
+                    Err(_) => LdltFactor::decompose(&xtx)?.inverse()?,
+                }
             }
-        }
-        Some(w) => {
-            // Scale-invariant weighted Bahadur matrix (X^T W X)^{-1} (X^T W^2 X) (X^T W X)^{-1}
-            let xtwx = xt_w_x(x, w)?;
-            let xtwx_inv = match CholeskyFactor::decompose(&xtwx, false).and_then(|c| c.inverse()) {
-                Ok(inv) => inv,
-                Err(_) => LdltFactor::decompose(&xtwx)?.inverse()?,
-            };
-            let w_sq: Vec<f64> = w.iter().map(|&wi| wi * wi).collect();
-            let meat = xt_w_x(x, &w_sq)?;
-            xtwx_inv.mat_mul(&meat)?.mat_mul(&xtwx_inv)?
-        }
+            Some(w) => {
+                // Scale-invariant weighted Bahadur matrix (X^T W X)^{-1} (X^T W^2 X) (X^T W X)^{-1}
+                let xtwx = xt_w_x(x, w)?;
+                let xtwx_inv =
+                    match CholeskyFactor::decompose(&xtwx, false).and_then(|c| c.inverse()) {
+                        Ok(inv) => inv,
+                        Err(_) => LdltFactor::decompose(&xtwx)?.inverse()?,
+                    };
+                let w_sq: Vec<f64> = w.iter().map(|&wi| wi * wi).collect();
+                let meat = xt_w_x(x, &w_sq)?;
+                xtwx_inv.mat_mul(&meat)?.mat_mul(&xtwx_inv)?
+            }
+        };
+        scale_symmetrize(&raw_cov, factor)?
     };
-
-    let cov_matrix = scale_symmetrize(&raw_cov, factor)?;
     let dof = if config.small_sample_dof {
         Some((n - p) as f64)
     } else {
@@ -1882,6 +2067,45 @@ pub fn wald_test_linear(
     })
 }
 
+/// Evaluates the joint Wald test of slope equality directly from a precomputed
+/// [`InterquantileResult`], avoiding recomputing the sandwich covariance matrix.
+pub fn wald_slope_equality_from_interquantile(
+    iq: &InterquantileResult,
+    n_obs: usize,
+    n_clusters: Option<usize>,
+    small_sample_dof: bool,
+    exclude_intercept: bool,
+) -> QregResult<WaldTestResult> {
+    let p = iq.diff.len();
+    if p == 0 || n_obs <= p {
+        return Err(QregError::InsufficientObservations { n: n_obs, p });
+    }
+    let start_col = if exclude_intercept && p > 1 { 1 } else { 0 };
+    let q = p - start_col;
+    let mut r_data = vec![0.0_f64; q * p];
+    for row in 0..q {
+        r_data[row * p + (start_col + row)] = 1.0;
+    }
+    let r_mat = Matrix::new(q, p, r_data)?;
+    let r_rhs = vec![0.0_f64; q];
+    let denom_dof = if small_sample_dof {
+        if let Some(g_count) = n_clusters {
+            if g_count < 2 {
+                return Err(QregError::InsufficientClusters {
+                    clusters: g_count,
+                    min_required: 2,
+                });
+            }
+            Some((g_count - 1) as f64)
+        } else {
+            Some((n_obs - p) as f64)
+        }
+    } else {
+        None
+    };
+    wald_test_linear(&iq.diff, &iq.cov_matrix, &r_mat, &r_rhs, denom_dof)
+}
+
 /// Koenker & Bassett (1982) joint Wald test of slope equality across two quantiles
 /// `H_0: beta_S(tau_high) = beta_S(tau_low)` (excluding column 0 intercept when `exclude_intercept = true`).
 pub fn wald_slope_equality_test(
@@ -1893,27 +2117,17 @@ pub fn wald_slope_equality_test(
     exclude_intercept: bool,
 ) -> QregResult<WaldTestResult> {
     let iq = interquantile_difference(fit_low, fit_high, x, weights, powell_config)?;
-    let p = x.ncols();
-    let n = x.nrows();
-    let start_col = if exclude_intercept && p > 1 { 1 } else { 0 };
-    let q = p - start_col;
-    let mut r_data = vec![0.0_f64; q * p];
-    for row in 0..q {
-        r_data[row * p + (start_col + row)] = 1.0;
-    }
-    let r_mat = Matrix::new(q, p, r_data)?;
-    let r_rhs = vec![0.0_f64; q];
-    let denom_dof = if powell_config.small_sample_dof {
-        if let Some(ref cl) = powell_config.cluster_ids {
-            let (g_count, _) = index_clusters(cl)?;
-            Some((g_count - 1) as f64)
-        } else {
-            Some((n - p) as f64)
-        }
-    } else {
-        None
+    let n_clusters = match powell_config.cluster_ids {
+        Some(ref cl) => Some(index_clusters(cl)?.0),
+        None => None,
     };
-    wald_test_linear(&iq.diff, &iq.cov_matrix, &r_mat, &r_rhs, denom_dof)
+    wald_slope_equality_from_interquantile(
+        &iq,
+        x.nrows(),
+        n_clusters,
+        powell_config.small_sample_dof,
+        exclude_intercept,
+    )
 }
 
 /// Configuration for Cade & Richards (1996) / Freedman–Lane residualized covariate
@@ -2077,7 +2291,7 @@ pub fn permutation_test_quantile(
                 }
             }
             let x_other_mat = Matrix::new(n, p - 1, x_other)?;
-            let qr = QrFactor::decompose(&x_other_mat)?;
+            let qr = CompactQr::decompose(&x_other_mat)?;
             let gamma = qr.solve_least_squares(&col_vec)?;
             let proj = mat_vec(&x_other_mat, &gamma)?;
             let mut resid = Vec::with_capacity(n);

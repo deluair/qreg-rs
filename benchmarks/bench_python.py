@@ -901,6 +901,7 @@ def main() -> None:
         run_cfm=True,
     )
     results["scale"] = scale_res
+    results["scale_ms_median"] = float(scale_res["median_ms"])
 
     if args.real_csv.is_file():
         real_res = benchmark_dataset(

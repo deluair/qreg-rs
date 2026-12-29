@@ -9,8 +9,11 @@ use crate::inference::{
     cluster_score_vectors, index_clusters, powell_bread_inverse, two_sided_normal_pvalue,
     PowellConfig,
 };
-use crate::linalg::{student_t_two_sided_pvalue, xt_w_x, Matrix};
-use crate::solver::{fit_quantile, QregFit, SolverConfig};
+use crate::linalg::{sample_quantiles_batch, student_t_two_sided_pvalue, xt_w_x, Matrix};
+use crate::solver::{
+    fit_quantile_cached, null_check_loss_from_q0, PrecomputedDesign, QregFit, SolverConfig,
+    SolverWorkspace,
+};
 
 /// Returns the canonical 19-point quantile grid `{0.05, 0.10, ..., 0.95}`.
 pub fn canonical_tau_grid() -> Vec<f64> {
@@ -141,6 +144,210 @@ pub(crate) fn resolve_thread_count(requested: Option<usize>, work_items: usize) 
     base.max(1).min(work_items.max(1))
 }
 
+fn precompute_null_losses(y: &[f64], weights: Option<&[f64]>, taus: &[f64]) -> Option<Vec<f64>> {
+    if weights.is_some() || taus.len() < 2 {
+        return None;
+    }
+    let q0s = sample_quantiles_batch(y, taus).ok()?;
+    let mut losses = Vec::with_capacity(taus.len());
+    for (&tau, &q0) in taus.iter().zip(q0s.iter()) {
+        losses.push(null_check_loss_from_q0(y, None, q0, tau));
+    }
+    Some(losses)
+}
+
+fn assemble_process_fit(
+    taus: &[f64],
+    results: Vec<QregResult<QregFit>>,
+    n: usize,
+    p: usize,
+    compute_crossings: bool,
+) -> QregResult<QuantileProcessFit> {
+    let k_len = taus.len();
+    let mut fits = Vec::with_capacity(k_len);
+    let mut coef_data = Vec::with_capacity(k_len * p);
+    for res in results {
+        let fit = res?;
+        coef_data.extend_from_slice(&fit.coefficients);
+        fits.push(fit);
+    }
+    let coefficients = Matrix::new(k_len, p, coef_data)?;
+    let crossing_diagnostics = if compute_crossings && k_len >= 2 {
+        compute_crossing_diagnostics(&fits, n)
+    } else {
+        CrossingDiagnostics {
+            n_obs_with_crossing: 0,
+            total_crossing_pairs: 0,
+            max_inversion_magnitude: 0.0,
+        }
+    };
+    Ok(QuantileProcessFit {
+        taus: taus.to_vec(),
+        fits,
+        coefficients,
+        crossing_diagnostics,
+    })
+}
+
+/// Estimates two quantile regression processes concurrently inside a single shared
+/// `std::thread::scope` work queue (LPT-ordered: larger sample scheduled first) so
+/// threads do not stall on a barrier between group 0 and group 1 in CFM decomposition.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_two_quantile_processes_shared(
+    y0: &[f64],
+    x0: &Matrix,
+    w0: Option<&[f64]>,
+    y1: &[f64],
+    x1: &Matrix,
+    w1: Option<&[f64]>,
+    config: &ProcessConfig,
+) -> QregResult<(QuantileProcessFit, QuantileProcessFit)> {
+    config.validate()?;
+    let n0 = y0.len();
+    let p0 = x0.ncols();
+    let n1 = y1.len();
+    let p1 = x1.ncols();
+    let k_len = config.taus.len();
+    if p0 == 0 || n0 <= p0 {
+        return Err(QregError::InsufficientObservations { n: n0, p: p0 });
+    }
+    if p1 == 0 || n1 <= p1 {
+        return Err(QregError::InsufficientObservations { n: n1, p: p1 });
+    }
+    if x0.nrows() != n0 {
+        return Err(QregError::DimensionMismatch {
+            context: "fit_two_quantile_processes_shared (X0 rows vs y0)",
+            expected: n0,
+            got: x0.nrows(),
+        });
+    }
+    if x1.nrows() != n1 {
+        return Err(QregError::DimensionMismatch {
+            context: "fit_two_quantile_processes_shared (X1 rows vs y1)",
+            expected: n1,
+            got: x1.nrows(),
+        });
+    }
+
+    let total_tasks = 2 * k_len;
+    let n_threads = resolve_thread_count(config.n_threads, total_tasks);
+    if n_threads <= 1 {
+        let f0 = fit_quantile_process(y0, x0, w0, config)?;
+        let f1 = fit_quantile_process(y1, x1, w1, config)?;
+        return Ok((f0, f1));
+    }
+
+    let design0 = (k_len >= 2)
+        .then(|| PrecomputedDesign::new(y0, x0, w0, config.solver.equilibrate_columns).ok())
+        .flatten();
+    let design1 = (k_len >= 2)
+        .then(|| PrecomputedDesign::new(y1, x1, w1, config.solver.equilibrate_columns).ok())
+        .flatten();
+    let null0 = precompute_null_losses(y0, w0, &config.taus);
+    let null1 = precompute_null_losses(y1, w1, &config.taus);
+
+    // Schedule larger group first (Longest Processing Time heuristic)
+    let group0_first = n0 >= n1;
+    let next_idx = AtomicUsize::new(0);
+    let mut slots0: Vec<Option<QregResult<QregFit>>> = (0..k_len).map(|_| None).collect();
+    let mut slots1: Vec<Option<QregResult<QregFit>>> = (0..k_len).map(|_| None).collect();
+    let taus = &config.taus;
+    let solver_cfg = &config.solver;
+    let d0_ref = design0.as_ref();
+    let d1_ref = design1.as_ref();
+    let n0_ref = null0.as_deref();
+    let n1_ref = null1.as_deref();
+
+    let worker_outputs = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut ws0 = SolverWorkspace::new(p0.max(1), p0.max(1));
+                let mut ws1 = SolverWorkspace::new(p1.max(1), p1.max(1));
+                let mut local = Vec::new();
+                loop {
+                    let task = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if task >= total_tasks {
+                        break;
+                    }
+                    let is_first = task < k_len;
+                    let idx = if is_first { task } else { task - k_len };
+                    let is_g0 = if group0_first { is_first } else { !is_first };
+                    if is_g0 {
+                        let nl = n0_ref.map(|arr| arr[idx]);
+                        local.push((
+                            0_u8,
+                            idx,
+                            fit_quantile_cached(
+                                y0, x0, taus[idx], w0, solver_cfg, d0_ref, nl, &mut ws0,
+                            ),
+                        ));
+                    } else {
+                        let nl = n1_ref.map(|arr| arr[idx]);
+                        local.push((
+                            1_u8,
+                            idx,
+                            fit_quantile_cached(
+                                y1, x1, taus[idx], w1, solver_cfg, d1_ref, nl, &mut ws1,
+                            ),
+                        ));
+                    }
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(n_threads);
+        for h in handles {
+            if let Ok(local) = h.join() {
+                all.push(local);
+            }
+        }
+        all
+    });
+
+    for local in worker_outputs {
+        for (grp, idx, res) in local {
+            if grp == 0 {
+                slots0[idx] = Some(res);
+            } else {
+                slots1[idx] = Some(res);
+            }
+        }
+    }
+
+    let mut res0 = Vec::with_capacity(k_len);
+    for slot in slots0 {
+        res0.push(slot.ok_or_else(|| QregError::InvalidParameter {
+            name: "taus",
+            reason: "missing group 0 worker output slot".to_string(),
+        })?);
+    }
+    let mut res1 = Vec::with_capacity(k_len);
+    for slot in slots1 {
+        res1.push(slot.ok_or_else(|| QregError::InvalidParameter {
+            name: "taus",
+            reason: "missing group 1 worker output slot".to_string(),
+        })?);
+    }
+
+    let f0 = assemble_process_fit(
+        &config.taus,
+        res0,
+        n0,
+        p0,
+        config.compute_crossing_diagnostics,
+    )?;
+    let f1 = assemble_process_fit(
+        &config.taus,
+        res1,
+        n1,
+        p1,
+        config.compute_crossing_diagnostics,
+    )?;
+    Ok((f0, f1))
+}
+
 /// Estimates the full quantile regression process across `config.taus` in parallel using
 /// `std::thread::scope`.
 pub fn fit_quantile_process(
@@ -164,12 +371,24 @@ pub fn fit_quantile_process(
         });
     }
 
+    let design = (k_len >= 2)
+        .then(|| PrecomputedDesign::new(y, x, weights, config.solver.equilibrate_columns).ok())
+        .flatten();
+    let null_losses = precompute_null_losses(y, weights, &config.taus);
+    let design_ref = design.as_ref();
+    let null_ref = null_losses.as_deref();
+
     let n_threads = resolve_thread_count(config.n_threads, k_len);
     let results: Vec<QregResult<QregFit>> = if n_threads == 1 {
+        let mut ws = SolverWorkspace::new(p.max(1), p.max(1));
         config
             .taus
             .iter()
-            .map(|&tau| fit_quantile(y, x, tau, weights, &config.solver))
+            .enumerate()
+            .map(|(idx, &tau)| {
+                let nl = null_ref.map(|arr| arr[idx]);
+                fit_quantile_cached(y, x, tau, weights, &config.solver, design_ref, nl, &mut ws)
+            })
             .collect()
     } else {
         let next_idx = AtomicUsize::new(0);
@@ -182,13 +401,20 @@ pub fn fit_quantile_process(
             for _ in 0..n_threads {
                 let next_ref = &next_idx;
                 handles.push(scope.spawn(move || {
+                    let mut ws = SolverWorkspace::new(p.max(1), p.max(1));
                     let mut local = Vec::new();
                     loop {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                         if idx >= k_len {
                             break;
                         }
-                        local.push((idx, fit_quantile(y, x, taus[idx], weights, solver_cfg)));
+                        let nl = null_ref.map(|arr| arr[idx]);
+                        local.push((
+                            idx,
+                            fit_quantile_cached(
+                                y, x, taus[idx], weights, solver_cfg, design_ref, nl, &mut ws,
+                            ),
+                        ));
                     }
                     local
                 }));
@@ -223,31 +449,13 @@ pub fn fit_quantile_process(
         extracted
     };
 
-    let mut fits = Vec::with_capacity(k_len);
-    let mut coef_data = Vec::with_capacity(k_len * p);
-    for res in results {
-        let fit = res?;
-        coef_data.extend_from_slice(&fit.coefficients);
-        fits.push(fit);
-    }
-    let coefficients = Matrix::new(k_len, p, coef_data)?;
-
-    let crossing_diagnostics = if config.compute_crossing_diagnostics && k_len >= 2 {
-        compute_crossing_diagnostics(&fits, n)
-    } else {
-        CrossingDiagnostics {
-            n_obs_with_crossing: 0,
-            total_crossing_pairs: 0,
-            max_inversion_magnitude: 0.0,
-        }
-    };
-
-    Ok(QuantileProcessFit {
-        taus: config.taus.clone(),
-        fits,
-        coefficients,
-        crossing_diagnostics,
-    })
+    assemble_process_fit(
+        &config.taus,
+        results,
+        n,
+        p,
+        config.compute_crossing_diagnostics,
+    )
 }
 
 fn compute_crossing_diagnostics(fits: &[QregFit], n: usize) -> CrossingDiagnostics {
