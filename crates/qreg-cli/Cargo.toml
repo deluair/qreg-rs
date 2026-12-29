@@ -1,0 +1,15 @@
+[package]
+name = "qreg-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency command-line interface for qreg-core quantile regression, quantile process, and counterfactual decomposition"
+
+[[bin]]
+name = "qreg"
+path = "src/main.rs"
+
+[dependencies]
+qreg-core = { path = "../qreg-core" }
